@@ -512,10 +512,12 @@ def convert_responses_to_claude_response(
     """
 
     output_items = responses_response.get("output", [])
-    if not output_items:
-        raise ProviderError(
-            message="No output in OpenAI Responses response", status_code=500
-        )
+    empty_stop = _responses_stop_reason(responses_response, has_tool_use=False)
+    limited_without_output = (
+        responses_response.get("output") == [] and empty_stop == Constants.STOP_MAX_TOKENS
+    )
+    if not output_items and not limited_without_output:
+        raise ProviderError(message="No output in OpenAI Responses response", status_code=500)
 
     for call_id, reasoning_items in extract_reasoning_by_call_id(output_items).items():
         reasoning_cache.store(call_id, reasoning_items)
@@ -568,7 +570,7 @@ def convert_responses_to_claude_response(
     }
 
 
-async def convert_responses_streaming_to_claude_with_cancellation(
+async def convert_responses_streaming_to_claude_with_cancellation(  # noqa: PLR0911
     openai_stream: AsyncIterator[str],
     original_request: ClaudeMessagesRequest,
     logger: Any,
@@ -577,6 +579,7 @@ async def convert_responses_streaming_to_claude_with_cancellation(
     request_id: str,
     *,
     reasoning_cache: ReasoningCache,
+    require_terminal_event: bool = False,
 ) -> AsyncIterator[str]:
     """Convert a Responses API SSE stream into an Anthropic SSE stream with cancellation.
 
@@ -603,6 +606,8 @@ async def convert_responses_streaming_to_claude_with_cancellation(
         openai_client: provider exposing a ``cancel_request`` method.
         request_id: upstream request identifier used for cancellation.
         reasoning_cache: cache of reasoning items, populated by ``call_id``.
+        require_terminal_event: treat a subscription stream ending before
+            its terminal response as an upstream failure.
 
     Yields:
         SSE lines in Anthropic Messages streaming API format.
@@ -707,7 +712,7 @@ async def convert_responses_streaming_to_claude_with_cancellation(
                 terminal_response = response_body
                 usage_data = _responses_usage(response_body.get("usage"))
 
-                if response_body.get("status") == "failed":
+                if event_type == "response.failed" or response_body.get("status") == "failed":
                     error_body = response_body.get("error") or {}
                     message = error_body.get("message") or "upstream response failed"
                     logger.warning(
@@ -801,17 +806,17 @@ async def convert_responses_streaming_to_claude_with_cancellation(
         yield _stream_error_event(status_code, str(e))
         return
     except (httpx.HTTPError, httpx.StreamError) as e:
-        # Transport break with the upstream mid-stream (e.g. an incomplete
-        # chunked read). Not an error-event, but a graceful finish: fall
-        # through to the terminal events below, preserving already sent
-        # partial content.
+        # Keep the existing graceful finish for API-key routes. Subscription
+        # clients need to know that the terminal event never arrived.
         logger.warning(
-            "upstream stream aborted; closing anthropic stream gracefully",
+            "upstream subscription stream aborted"
+            if require_terminal_event
+            else "upstream stream aborted; closing anthropic stream gracefully",
             provider=openai_client.name,
             request_id=request_id,
             error_type=type(e).__name__,
         )
-        ended_early = True
+        ended_early = not require_terminal_event
     except Exception as e:
         logger.error(f"Streaming error: {e}")
         logger.error(traceback.format_exc())
@@ -820,6 +825,10 @@ async def convert_responses_streaming_to_claude_with_cancellation(
             "error": {"type": "api_error", "message": f"Streaming error: {str(e)}"},
         }
         yield f"event: error\ndata: {json.dumps(error_event, ensure_ascii=False)}\n\n"
+        return
+
+    if require_terminal_event and not terminal_response and not ended_early:
+        yield _stream_error_event(502, "upstream closed the stream without a terminal event")
         return
 
     if not has_output and not ended_early:
