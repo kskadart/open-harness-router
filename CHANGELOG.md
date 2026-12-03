@@ -4,6 +4,16 @@ All notable changes to this project are documented in this file. The format foll
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions are `major.minor.micro`
 and every release is tagged `vX.Y.Z`.
 
+## [0.10.0] - 2026-12-03
+
+### Added
+
+- Route Claude Code Messages through a ChatGPT subscription OAuth provider ([#63](https://github.com/kskadart/open-harness-router/pull/63))
+
+### Fixed
+
+- Omit empty text blocks from replayed Kimi Responses history ([#68](https://github.com/kskadart/open-harness-router/pull/68))
+
 ## [0.9.2] - 2026-11-28
 
 ### Fixed
